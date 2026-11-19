@@ -94,6 +94,21 @@ resource "aws_subnet" "private" {
   }
 }
 
+# Second private subnet, in the first AZ (same AZ as the NAT gateway), so nodes
+# can run in 2 AZs. If one AZ has no capacity, EKS starts nodes in the other.
+# It shares the private route table, so it uses the same NAT gateway and EIP.
+resource "aws_subnet" "private_a" {
+  vpc_id            = aws_vpc.main.id
+  cidr_block        = "10.0.11.0/24"
+  availability_zone = data.aws_availability_zones.available.names[0]
+
+  tags = {
+    Name                                        = "${var.cluster_name}-private-a"
+    "kubernetes.io/cluster/${var.cluster_name}" = "shared"
+    "kubernetes.io/role/internal-elb"           = "1"
+  }
+}
+
 resource "aws_route_table" "public" {
   vpc_id = aws_vpc.main.id
 
@@ -155,6 +170,11 @@ resource "aws_route_table_association" "private" {
   route_table_id = aws_route_table.private.id
 }
 
+resource "aws_route_table_association" "private_a" {
+  subnet_id      = aws_subnet.private_a.id
+  route_table_id = aws_route_table.private.id
+}
+
 resource "aws_iam_role" "cluster" {
   name = "${var.cluster_name}-cluster-role"
 
@@ -179,7 +199,7 @@ resource "aws_eks_cluster" "main" {
   version  = var.kubernetes_version
 
   vpc_config {
-    subnet_ids              = [aws_subnet.public.id, aws_subnet.private.id]
+    subnet_ids              = [aws_subnet.public.id, aws_subnet.private.id, aws_subnet.private_a.id]
     endpoint_public_access  = true
     endpoint_private_access = true
   }
@@ -219,7 +239,7 @@ resource "aws_eks_node_group" "main" {
   cluster_name    = aws_eks_cluster.main.name
   node_group_name = "${var.cluster_name}-nodes"
   node_role_arn   = aws_iam_role.nodes.arn
-  subnet_ids      = [aws_subnet.private.id]
+  subnet_ids      = [aws_subnet.private.id, aws_subnet.private_a.id]
   instance_types  = var.instance_types
   capacity_type   = var.capacity_type
 

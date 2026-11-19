@@ -232,11 +232,11 @@ ip-10-0-x-x.ec2.internal      Ready    <none>   2m    v1.36.x
 
 ## What gets created
 
-- VPC (`10.0.0.0/16`) with 2 public subnets (`10.0.0.0/24`, `10.0.1.0/24`) and 1 private subnet (`10.0.10.0/24`). Load balancers use the public subnets; worker nodes run only in the private one. The second public subnet shares the private subnet's AZ, because a load balancer can only reach nodes in AZs where it has a subnet.
-- NAT gateway in the public subnet so worker nodes in the private subnet can reach the internet
+- VPC (`10.0.0.0/16`) with 2 public subnets (`10.0.0.0/24`, `10.0.1.0/24`) and 2 private subnets (`10.0.10.0/24`, `10.0.11.0/24`), one of each in 2 AZs. Load balancers use the public subnets; worker nodes run only in the private ones. A load balancer can only reach nodes in AZs where it has a subnet, so each private subnet has a public subnet in its AZ.
+- One NAT gateway in the first public subnet, shared by both private subnets, so worker nodes can reach the internet
 - Internet Gateway and route tables
 - EKS control plane (Kubernetes 1.36)
-- Managed node group — 2× Spot worker nodes (t3.large class) in the private subnet (2 so the monitoring stack fits)
+- Managed node group — 2× On-Demand worker nodes (t3.large class) spread across both private subnets (2 so the monitoring stack fits)
 - IAM roles for the cluster and nodes
 - OIDC provider (enables pods to assume IAM roles)
 - EBS CSI Driver addon (enables Kubernetes persistent volumes on EBS)
