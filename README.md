@@ -149,7 +149,7 @@ Default values are already set and will work out of the box:
 | `cluster_name` | `emart-eks-cluster` | EKS cluster name |
 | `kubernetes_version` | `1.36` | EKS Kubernetes version |
 | `instance_types` | `["t3.large", "t3a.large", "m5.large", "m5a.large"]` | Worker node instance types |
-| `capacity_type` | `SPOT` | `SPOT` (cheaper, can be interrupted) or `ON_DEMAND` |
+| `capacity_type` | `ON_DEMAND` | `SPOT` (cheaper, can be interrupted) or `ON_DEMAND` |
 | `desired_nodes` | `1` | Number of nodes to run |
 | `min_nodes` | `1` | Minimum nodes |
 | `max_nodes` | `2` | Maximum nodes |

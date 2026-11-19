@@ -21,7 +21,7 @@ variable "instance_types" {
 
 variable "capacity_type" {
   description = "SPOT (about 60-70% cheaper, can be interrupted) or ON_DEMAND"
-  default     = "SPOT"
+  default     = "ON_DEMAND"
 }
 
 variable "desired_nodes" {
