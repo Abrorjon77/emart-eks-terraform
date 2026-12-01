@@ -35,3 +35,20 @@ resource "aws_secretsmanager_secret_version" "grafana" {
   secret_string_wo         = jsonencode({ username = "admin", password = var.grafana_admin_password })
   secret_string_wo_version = 1
 }
+
+# Slack Incoming Webhook URL for Alertmanager, used by the monitoring stack in
+# emart-k8s-config. Anyone with this URL can post to the channel, so it is a secret.
+resource "aws_secretsmanager_secret" "alertmanager" {
+  name        = "emart/alertmanager"
+  description = "Slack webhook URL that Alertmanager sends alerts to"
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+resource "aws_secretsmanager_secret_version" "alertmanager" {
+  secret_id                = aws_secretsmanager_secret.alertmanager.id
+  secret_string_wo         = jsonencode({ slack_webhook_url = var.slack_webhook_url })
+  secret_string_wo_version = 1
+}

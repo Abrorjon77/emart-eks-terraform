@@ -26,3 +26,10 @@ variable "grafana_admin_password" {
   sensitive   = true
   ephemeral   = true
 }
+
+variable "slack_webhook_url" {
+  description = "Slack Incoming Webhook URL for alerts; set it in terraform.tfvars (gitignored)"
+  type        = string
+  sensitive   = true
+  ephemeral   = true
+}

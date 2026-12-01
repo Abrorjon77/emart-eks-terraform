@@ -28,14 +28,15 @@ aws configure
 Run these in order. Each step depends on the one before it.
 
 ```bash
-# 1. Create the state bucket, DNS zone, certificate and MySQL secret (bootstrap keeps its own state locally)
+# 1. Create the state bucket, DNS zone, certificate and secrets (bootstrap keeps its own state locally)
 cd bootstrap
-cat > terraform.tfvars <<'EOF'      # gitignored; the password never goes into a .tf file
+cat > terraform.tfvars <<'EOF'      # gitignored; secrets never go into a .tf file
 mysql_password         = "<your-mysql-password>"
 grafana_admin_password = "<a-long-random-password>"
+slack_webhook_url      = "https://hooks.slack.com/services/..."   # Slack Incoming Webhook for alerts
 EOF
 terraform init
-terraform plan          # 12 to add: bucket + 3 settings, hosted zone, certificate, 2 validation records, 2 secrets + their values
+terraform plan          # 14 to add: bucket + 3 settings, hosted zone, certificate, 2 validation records, 3 secrets + their values
 terraform apply         # type "yes"
 terraform output name_servers   # paste these 4 into GoDaddy, see "Step 1b"
 cd ..
@@ -64,11 +65,21 @@ The steps below explain each part in more detail.
 
 ## Step 1 — Create the S3 state bucket with `bootstrap/`
 
-The main config stores its state in S3, so the bucket must exist first. The [bootstrap/](bootstrap/) folder is a small, separate Terraform config that creates it (versioned, encrypted, public access blocked).
+The main config stores its state in S3, so the bucket must exist first. The [bootstrap/](bootstrap/) folder is a small, separate Terraform config that creates it (versioned, encrypted, public access blocked). It also creates everything that must survive cluster rebuilds: the Route 53 hosted zone, the ACM certificate (Step 1b), and the secrets in AWS Secrets Manager (see [Secrets](#secrets)).
 
 **Why this works:** `bootstrap/` has no `backend` block, so its state is saved as a local file (`bootstrap/terraform.tfstate`) and does not need S3. That is what lets it create the bucket the main config depends on.
 
-Run it once:
+First create `bootstrap/terraform.tfvars` (gitignored) with the three secret values. They have no defaults, so `terraform apply` asks for them if the file is missing:
+
+```hcl
+mysql_password         = "<your-mysql-password>"
+grafana_admin_password = "<a-long-random-password>"
+slack_webhook_url      = "https://hooks.slack.com/services/..."
+```
+
+For the Slack URL: create a channel (for example `#emart-alerts`), then at api.slack.com/apps → **Create App → Incoming Webhooks → On → Add New Webhook** and pick that channel.
+
+Then run it once:
 
 ```bash
 cd bootstrap
@@ -150,24 +161,24 @@ Default values are already set and will work out of the box:
 | `kubernetes_version` | `1.36` | EKS Kubernetes version |
 | `instance_types` | `["t3.large", "t3a.large", "m5.large", "m5a.large"]` | Worker node instance types |
 | `capacity_type` | `ON_DEMAND` | `SPOT` (cheaper, can be interrupted) or `ON_DEMAND` |
-| `desired_nodes` | `1` | Number of nodes to run |
+| `desired_nodes` | `2` | Number of nodes to run (1 is not enough memory for the monitoring stack) |
 | `min_nodes` | `1` | Minimum nodes |
 | `max_nodes` | `2` | Maximum nodes |
 
 To override, create a `terraform.tfvars` file (also gitignored):
 
 ```hcl
-cluster_name   = "my-cluster"
-instance_types = ["t3.medium"]
-capacity_type  = "ON_DEMAND"
-desired_nodes  = 2
+cluster_name  = "my-cluster"
+capacity_type = "SPOT"
 ```
 
 Or pass values inline at apply time:
 
 ```bash
-terraform apply -var="capacity_type=ON_DEMAND"
+terraform apply -var="capacity_type=SPOT"
 ```
+
+**Spot or On-Demand?** Spot is about 60% cheaper, but AWS can take the nodes back, and sometimes has none to give: on 2026-11-09 Spot capacity ran out in one AZ and the whole site went down for ~10 minutes. That is why the default is On-Demand. Changing `capacity_type` replaces the node group (all nodes are recreated), so change it while the cluster is stopped.
 
 ---
 
@@ -215,17 +226,18 @@ cluster_arn      = "arn:aws:eks:us-east-1:..."
 aws eks update-kubeconfig --region us-east-1 --name emart-eks-cluster   # use your cluster_name if you overrode it
 ```
 
-Verify the nodes are ready:
+Verify the nodes are ready, and which AZ each one is in:
 
 ```bash
-kubectl get nodes
+kubectl get nodes -L topology.kubernetes.io/zone
 ```
 
-Expected output:
+Expected output (2 nodes, usually one per AZ; EKS does not guarantee the split):
 
 ```
-NAME                          STATUS   ROLES    AGE   VERSION
-ip-10-0-x-x.ec2.internal      Ready    <none>   2m    v1.36.x
+NAME                           STATUS   ROLES    AGE   VERSION    ZONE
+ip-10-0-10-x.ec2.internal      Ready    <none>   2m    v1.36.x    us-east-1b
+ip-10-0-11-x.ec2.internal      Ready    <none>   2m    v1.36.x    us-east-1a
 ```
 
 ---
@@ -242,15 +254,22 @@ ip-10-0-x-x.ec2.internal      Ready    <none>   2m    v1.36.x
 - EBS CSI Driver addon (enables Kubernetes persistent volumes on EBS)
 - AWS Load Balancer Controller (Helm chart in `kube-system`, IAM role via IRSA). It turns Kubernetes `Ingress` resources into ALBs. The IAM policy is the official one, kept in [policies/aws-load-balancer-controller.json](policies/aws-load-balancer-controller.json); when you bump `alb_controller_chart_version`, update the policy from the same release.
 - ExternalDNS (Helm chart in `kube-system`, IAM role via IRSA, limited to the `registan.xyz` zone). It reads the hostnames on the Ingress and keeps the Route 53 records pointing at the current ALB, so a rebuild needs no DNS changes. With `policy=sync` it also deletes those records when the app is deleted.
-- External Secrets Operator (Helm chart in `external-secrets`, IAM role via IRSA that can only read secrets named `emart/*`). The app's Helm chart asks it for `emart/mysql` (creates `mysql-secret`), and the monitoring stack asks for `emart/grafana` (creates `grafana-admin`), so there is no `kubectl create secret` step.
+- External Secrets Operator (Helm chart in `external-secrets`, IAM role via IRSA that can only read secrets named `emart/*`). The Helm charts in `emart-k8s-config` ask it for the secrets below, so there is no `kubectl create secret` step.
 
-### The MySQL password
+### Secrets
 
-The password is stored in AWS Secrets Manager as `emart/mysql`, created by `bootstrap/` and kept between rebuilds ($0.40/month).
+All three are created by `bootstrap/` in AWS Secrets Manager and kept between rebuilds ($0.40/month each):
 
-- **Where you set it:** `bootstrap/terraform.tfvars` (gitignored). The variable is `sensitive` and `ephemeral`, and the secret uses a write-only argument, so the password is never written to `.tf` files, plan files or `terraform.tfstate`.
-- **Use the password the app expects.** The `javaapi` image connects with it, so a different value breaks the app.
-- **To change it:** edit `terraform.tfvars`, bump `secret_string_wo_version` in [bootstrap/secrets.tf](bootstrap/secrets.tf), run `terraform apply` in `bootstrap/`. External Secrets updates `mysql-secret` within an hour (`refreshInterval`). MySQL itself only reads it on first start, so changing the password of an existing database also needs an `ALTER USER` inside MySQL.
+| Secret | Contents | Copied into the cluster as | Used by |
+|---|---|---|---|
+| `emart/mysql` | `password` | `mysql-secret` (namespace `emart`) | MySQL and `javaapi` |
+| `emart/grafana` | `username`, `password` | `grafana-admin` (namespace `monitoring`) | Grafana login |
+| `emart/alertmanager` | `slack_webhook_url` | `alertmanager-slack` (namespace `monitoring`) | Alertmanager, to post alerts to Slack |
+
+- **Where you set them:** `bootstrap/terraform.tfvars` (gitignored). The variables are `sensitive` and `ephemeral`, and the secrets use write-only arguments, so the values are never written to `.tf` files, plan files or `terraform.tfstate`.
+- **Use the MySQL password the app expects.** The `javaapi` image connects with it, so a different value breaks the app.
+- **To change one:** edit `terraform.tfvars`, bump that secret's `secret_string_wo_version` in [bootstrap/secrets.tf](bootstrap/secrets.tf) (Terraform cannot see a write-only value change otherwise), run `terraform apply` in `bootstrap/`. External Secrets updates the Kubernetes secret within an hour (`refreshInterval`). MySQL itself only reads its password on first start, so changing the password of an existing database also needs an `ALTER USER` inside MySQL.
+- **To read one:** `aws secretsmanager get-secret-value --secret-id emart/mysql --query SecretString --output text`
 
 ---
 
@@ -282,12 +301,14 @@ This does not delete the S3 state bucket, which belongs to `bootstrap/` and has 
 | Resource | Rate |
 |---|---|
 | EKS control plane | $0.10 / hr |
-| t3.large-class node (×1) | ~$0.03 / hr Spot, $0.0832 / hr on-demand |
-| NAT gateway | $0.045 / hr + $0.045 / GB processed |
+| 2 t3.large-class nodes | ~$0.166 / hr On-Demand (~$0.06–0.095 / hr with Spot) |
+| NAT gateway (one, shared by both private subnets) | $0.045 / hr + $0.045 / GB processed |
 | Route 53 hosted zone (kept between rebuilds) | $0.50 / month |
-| Secrets Manager secrets `emart/mysql`, `emart/grafana` (kept between rebuilds) | $0.80 / month |
+| Secrets Manager: `emart/mysql`, `emart/grafana`, `emart/alertmanager` (kept between rebuilds) | $1.20 / month |
 | ALB (created when the app is deployed) | ~$0.0225 / hr + LCU usage, plus ~$0.01 / hr for its 2 public IPs |
-| **Total** | **~$0.21 / hr (~$155 / month) with Spot and the app deployed** |
+| **Total** | **~$0.34 / hr (~$250 / month if left running 24/7) with On-Demand nodes and the app deployed** |
+
+The second private subnet costs nothing. Destroying the cluster when not in use is what keeps the bill low.
 
 ---
 
@@ -296,5 +317,5 @@ This does not delete the S3 state bucket, which belongs to `bootstrap/` and has 
 | Repo | Purpose |
 |---|---|
 | `emart-eks-terraform` | This repo — AWS infrastructure |
-| `emart-k8s-config` | Kubernetes manifests (Deployments, Services, Ingress) |
+| `emart-k8s-config` | App Helm chart and Argo CD Applications, including monitoring: Prometheus, Grafana, Loki, Alloy, Alertmanager (Slack) and the blackbox probe for the SLO |
 | `emartapp` | Application source code and GitHub Actions CI/CD |
