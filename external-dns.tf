@@ -91,8 +91,11 @@ resource "helm_release" "external_dns" {
     { name = "serviceAccount.annotations.eks\\.amazonaws\\.com/role-arn", value = aws_iam_role.external_dns.arn },
   ]
 
+  # Wait for the ALB controller: its webhook checks every new Service, and the
+  # chart's Service fails to create until the controller pods are running
   depends_on = [
     aws_eks_node_group.main,
     aws_iam_role_policy_attachment.external_dns,
+    helm_release.alb_controller,
   ]
 }
